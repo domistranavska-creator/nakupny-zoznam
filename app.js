@@ -1073,6 +1073,7 @@ function renderCalendar() {
     grid.appendChild(button);
   }
   renderToday();
+  renderTomorrow();
   renderAgenda();
   renderUpcoming();
 }
@@ -1133,6 +1134,23 @@ function renderToday() {
     const empty = document.createElement("div");
     empty.className = "today-empty";
     empty.innerHTML = '<span>Voľný deň</span><small>Zatiaľ nemáte nič naplánované.</small>';
+    list.appendChild(empty);
+    return;
+  }
+  records.forEach(item => list.appendChild(renderAgendaRow(item)));
+}
+
+function renderTomorrow() {
+  const list = $("#tomorrow-list");
+  if (!list) return;
+  const tomorrow = dateKey(addDays(new Date(), 1));
+  list.innerHTML = "";
+  $("#tomorrow-date-label").textContent = formatDateLong(tomorrow);
+  const records = eventsOnDate(tomorrow);
+  if (!records.length) {
+    const empty = document.createElement("div");
+    empty.className = "tomorrow-empty";
+    empty.textContent = "Zajtra zatiaľ nič nemáte.";
     list.appendChild(empty);
     return;
   }
@@ -1689,6 +1707,7 @@ function bindEvents() {
     renderCalendar();
   });
   $("#add-today-event").addEventListener("click", () => openEventSheet(null, dateKey(new Date())));
+  $("#add-tomorrow-event").addEventListener("click", () => openEventSheet(null, dateKey(addDays(new Date(), 1))));
   $("#add-event").addEventListener("click", () => openEventSheet(null));
   $("#close-event").addEventListener("click", () => closeSheet("event"));
   $("#event-backdrop").addEventListener("click", () => closeSheet("event"));

@@ -1,4 +1,4 @@
-const CACHE_NAME = "spolu-runtime-v2026-09-04-no-event-icons-v22";
+const CACHE_NAME = "spolu-runtime-v2026-09-07-tomorrow-preview-v23";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
