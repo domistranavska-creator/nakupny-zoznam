@@ -1,6 +1,6 @@
 {
-  "name": "Spolu - kalend\u00e1r a zoznamy",
-  "short_name": "Spolu",
+  "name": "N\u00e1kupn\u00fd zoznam",
+  "short_name": "Zoznam",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

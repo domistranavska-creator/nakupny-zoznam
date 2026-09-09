@@ -1,4 +1,4 @@
-const CACHE_NAME = "spolu-runtime-v2026-09-07-tomorrow-preview-v23";
+const CACHE_NAME = "spolu-runtime-v2026-09-09-revert-tomorrow-v24";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
