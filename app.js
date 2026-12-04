@@ -3,7 +3,6 @@
 const STORAGE = {
   shopping: "nakupnyZoznam_neonMEGA_items",
   events: "spolu_calendar_events_v1",
-  tasks: "spolu_tasks_v1",
   device: "nakupny_zoznam_device_v2",
   unsaved: "nakupny_zoznam_unsaved_v2",
   dirtyScopes: "spolu_dirty_scopes_v1",
@@ -11,21 +10,19 @@ const STORAGE = {
   activeView: "spolu_active_view_v1"
 };
 
-const SHEETS_SYNC_URL = "https://script.google.com/macros/s/AKfycbw260UlklkZ4KEtiTvfHtvRr_z3R1Te5Ne3Foch9e38nBuWaeo1Y9eRY7dLKqONmyquFg/exec";
+const SHEETS_SYNC_URL = "https://script.google.com/macros/s/AKfycbxnZwxCrgnmZ3o_2vv9Qt0ILvPR-PX-JFjF3qEcUvc9BZpPGzKoNs22mrFjpQt3WC1J1g/exec";
 const AUTO_SAVE_DELAY = 850;
 const LIVE_SYNC_INTERVAL = 4000;
 const IDLE_SYNC_INTERVAL = 15000;
 const ACTIVE_SYNC_WINDOW = 120000;
 const PULL_THRESHOLD = 84;
 const VALID_COLORS = new Set(["aqua", "coral", "sun", "leaf", "blue"]);
-const VALID_PRIORITIES = new Set(["low", "normal", "high"]);
 const VALID_ASSIGNEES = new Set(["both", "domi", "peto"]);
 const VALID_RECURRENCES = new Set(["none", "daily", "weekly", "monthly", "yearly"]);
 
 const state = {
   shopping: [],
   events: [],
-  tasks: [],
   activeView: localStorage.getItem(STORAGE.activeView) || "shopping",
   selectedDate: dateKey(new Date()),
   calendarCursor: startOfMonth(new Date()),
@@ -232,39 +229,6 @@ function normalizeEvents(records) {
   });
 }
 
-function normalizeTasks(records) {
-  return dedupe(records, (record, index) => {
-    if (!record || !String(record.title || "").trim()) return null;
-    return Object.assign({
-      id: record.id ? String(record.id) : uid(),
-      title: String(record.title).trim().slice(0, 100),
-      done: record.done === true,
-      doneAt: record.doneAt ? String(record.doneAt) : null,
-      dueDate: String(record.dueDate || ""),
-      priority: VALID_PRIORITIES.has(record.priority) ? record.priority : "normal",
-      assignedTo: VALID_ASSIGNEES.has(record.assignedTo) ? record.assignedTo : "both",
-      order: Number.isFinite(Number(record.order)) ? Number(record.order) : index,
-      deleted: record.deleted === true,
-      updatedAt: String(record.updatedAt || record.doneAt || "1970-01-01T00:00:00.000Z"),
-      updatedById: String(record.updatedById || ""),
-      updatedByType: String(record.updatedByType || ""),
-      updatedByLabel: String(record.updatedByLabel || "")
-    }, creationFields(record));
-  }, compareTasks);
-}
-
-function compareTasks(a, b) {
-  if (a.done !== b.done) return a.done ? 1 : -1;
-  const priorityRank = { high: 0, normal: 1, low: 2 };
-  if (priorityRank[a.priority] !== priorityRank[b.priority]) {
-    return priorityRank[a.priority] - priorityRank[b.priority];
-  }
-  if (a.dueDate && b.dueDate && a.dueDate !== b.dueDate) return a.dueDate.localeCompare(b.dueDate);
-  if (a.dueDate !== b.dueDate) return a.dueDate ? -1 : 1;
-  if (a.order !== b.order) return a.order - b.order;
-  return timeMs(b.createdAt) - timeMs(a.createdAt);
-}
-
 function visibleShopping() {
   return state.shopping.filter(item => !item.deleted);
 }
@@ -273,17 +237,11 @@ function visibleEvents() {
   return state.events.filter(item => !item.deleted);
 }
 
-function visibleTasks() {
-  return state.tasks.filter(item => !item.deleted);
-}
-
 function persistAll() {
   state.shopping = normalizeShopping(state.shopping);
   state.events = normalizeEvents(state.events);
-  state.tasks = normalizeTasks(state.tasks);
   saveJson(STORAGE.shopping, state.shopping);
   saveJson(STORAGE.events, state.events);
-  saveJson(STORAGE.tasks, state.tasks);
 }
 
 function setUnsaved(value) {
@@ -345,45 +303,149 @@ function markDirty(delay, scope) {
   }, typeof delay === "number" ? delay : AUTO_SAVE_DELAY);
 }
 
+const SESSION_KEY = "spolu_sync_session_v1";
+let syncSession = sessionStorage.getItem(SESSION_KEY) || "";
+let loginClient;
+let loginExpiresAt = 0;
+let identityLibrary;
+
+function requestServer(payload) {
+  return fetch(SHEETS_SYNC_URL, {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify(payload)
+  }).then(response => {
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
+  });
+}
+
+function showPrivateApp(visible) {
+  $("#private-app").hidden = !visible;
+  $("#private-nav").hidden = !visible;
+  $("#sign-in-panel").hidden = visible;
+}
+
+function loadIdentityLibrary() {
+  if (!identityLibrary) {
+    identityLibrary = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://accounts.google.com/gsi/client";
+      script.onload = resolve;
+      script.onerror = () => {
+        script.remove();
+        reject(new Error("Google Identity Services unavailable"));
+      };
+      document.head.appendChild(script);
+    }).catch(error => {
+      identityLibrary = null;
+      throw error;
+    });
+  }
+  return identityLibrary;
+}
+
+async function prepareLogin(message) {
+  const button = $("#sign-in");
+  $("#sign-in-status").textContent = message || "Pripravujem prihlásenie…";
+  button.disabled = true;
+  loginClient = null;
+  try {
+    const [config] = await Promise.all([
+      fetch(SHEETS_SYNC_URL + "?action=auth-config", { cache: "no-store" }).then(response => response.json()),
+      loadIdentityLibrary()
+    ]);
+    if (!config.ok || !config.clientId || !config.challenge || config.origin !== location.origin) {
+      throw new Error("Google login settings missing");
+    }
+    loginClient = google.accounts.oauth2.initCodeClient({
+      client_id: config.clientId,
+      scope: "openid email",
+      include_granted_scopes: false,
+      select_account: true,
+      ux_mode: "popup",
+      state: config.challenge,
+      callback: result => completeLogin(result, config.challenge),
+      error_callback: () => {
+        $("#sign-in-status").textContent = "Prihlásenie sa neotvorilo alebo bolo zavreté. Skús znova.";
+        button.disabled = false;
+      }
+    });
+    loginExpiresAt = Date.now() + 540000;
+    $("#sign-in-status").textContent = message || "Prihlás sa svojím Google účtom.";
+  } catch {
+    $("#sign-in-status").textContent = navigator.onLine
+      ? "Prihlásenie zatiaľ nie je dostupné. Skús znova."
+      : "Na prihlásenie potrebuješ internet.";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function completeLogin(result, challenge) {
+  if (!result.code || result.state !== challenge) {
+    await prepareLogin("Prihlásenie sa nedokončilo. Skús znova.");
+    return;
+  }
+  try {
+    const response = await requestServer({ action: "login", code: result.code, challenge });
+    if (!response.ok || !response.session) {
+      await prepareLogin(response.code === "ACCOUNT_DENIED"
+        ? "Tento Google účet nemá prístup. Vyber svoj povolený účet."
+        : "Prihlásenie sa nepodarilo. Skús znova.");
+      return;
+    }
+    sessionStorage.setItem(SESSION_KEY, response.session);
+    syncSession = response.session;
+    showPrivateApp(true);
+    scheduleLiveSync(0);
+  } catch {
+    await prepareLogin("Prihlásenie sa nepodarilo. Skús znova.");
+  }
+}
+
+function clearLogin(message) {
+  syncSession = "";
+  sessionStorage.removeItem(SESSION_KEY);
+  window.clearTimeout(state.liveSyncTimer);
+  window.clearTimeout(state.syncTimer);
+  closeSheet("event");
+  closeSheet("settings");
+  showPrivateApp(false);
+  prepareLogin(message);
+}
+
+function requestSync(payload) {
+  const session = syncSession;
+  return requestServer({ ...payload, session }).then(data => {
+    if (session !== syncSession) return null;
+    if (data && data.code === "AUTH_REQUIRED") {
+      clearLogin("Prihlás sa znova a pokračuj.");
+      return null;
+    }
+    return parseRemote(data);
+  });
+}
+
 function parseRemote(data) {
   if (Array.isArray(data)) {
-    return { shopping: normalizeShopping(data), events: null, tasks: null };
+    return { shopping: normalizeShopping(data), events: null };
   }
   if (!data || data.ok === false) throw new Error(data && data.error ? data.error : "Neplatná odpoveď");
   return {
     shopping: Array.isArray(data.items) ? normalizeShopping(data.items) : null,
-    events: Array.isArray(data.events) ? normalizeEvents(data.events) : null,
-    tasks: Array.isArray(data.tasks) ? normalizeTasks(data.tasks) : null
+    events: Array.isArray(data.events) ? normalizeEvents(data.events) : null
   };
 }
 
-function readJsonResponse(response) {
-  if (!response.ok) throw new Error("HTTP " + response.status);
-  return response.json().then(parseRemote);
-}
-
 function fetchRemote() {
-  const attempts = [
-    () => fetch(SHEETS_SYNC_URL + "?action=get&_=" + Date.now(), { method: "GET", cache: "no-store" }),
-    () => fetch(SHEETS_SYNC_URL + "?action=load&_=" + Date.now(), { method: "GET", cache: "no-store" }),
-    () => fetch(SHEETS_SYNC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "get" })
-    })
-  ];
-  let index = 0;
-  function next(lastError) {
-    if (index >= attempts.length) return Promise.reject(lastError || new Error("Synchronizácia nie je dostupná"));
-    const attempt = attempts[index++];
-    return attempt().then(readJsonResponse).catch(next);
-  }
-  return next();
+  return requestSync({ action: "get" });
 }
 
 function effectiveDirtyScopes() {
   if (state.dirtyScopes.size) return new Set(state.dirtyScopes);
-  return state.unsaved ? new Set(["shopping", "events", "tasks"]) : new Set();
+  return state.unsaved ? new Set(["shopping", "events"]) : new Set();
 }
 
 function hasSyncableChanges() {
@@ -418,15 +480,6 @@ function applyRemote(remote, requestRevision) {
       dataChanged = true;
     }
   }
-  if (remote.tasks) {
-    const next = changedDuringRequest || state.dirtyScopes.has("tasks")
-      ? normalizeTasks([...remote.tasks, ...state.tasks])
-      : remote.tasks;
-    if (!recordsEqual(state.tasks, next)) {
-      state.tasks = next;
-      dataChanged = true;
-    }
-  }
   if (dataChanged) {
     persistAll();
     renderAll();
@@ -438,12 +491,7 @@ function postSnapshot(snapshot, scopes) {
   const payload = { action: "sync" };
   if (scopes.has("shopping")) payload.items = snapshot.shopping;
   if (scopes.has("events")) payload.events = snapshot.events;
-  if (scopes.has("tasks")) payload.tasks = snapshot.tasks;
-  return fetch(SHEETS_SYNC_URL, {
-    method: "POST",
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify(payload)
-  }).then(readJsonResponse);
+  return requestSync(payload);
 }
 
 function finishSync() {
@@ -458,6 +506,7 @@ function finishSync() {
 }
 
 function syncToSheets(showFeedback) {
+  if (!syncSession) return Promise.resolve(false);
   if (state.syncing) {
     state.syncQueued = true;
     return Promise.resolve(false);
@@ -470,15 +519,15 @@ function syncToSheets(showFeedback) {
   if (!requestedScopes.size) return loadFromSheets(showFeedback, false);
   const local = {
     shopping: normalizeShopping(state.shopping),
-    events: normalizeEvents(state.events),
-    tasks: normalizeTasks(state.tasks)
+    events: normalizeEvents(state.events)
   };
   state.syncing = true;
   setStatus("saving", "Ukladám");
 
   return postSnapshot(local, requestedScopes)
     .then(finalRemote => {
-      state.backendLimited = !finalRemote.events || !finalRemote.tasks;
+      if (!finalRemote) return false;
+      state.backendLimited = !finalRemote.events;
       state.connectionError = false;
       state.pollFailures = 0;
       const changed = applyRemote(finalRemote, requestRevision);
@@ -489,7 +538,6 @@ function syncToSheets(showFeedback) {
       } else {
         if (finalRemote.shopping) state.dirtyScopes.delete("shopping");
         if (finalRemote.events) state.dirtyScopes.delete("events");
-        if (finalRemote.tasks) state.dirtyScopes.delete("tasks");
         persistDirtyScopes();
         setUnsaved(state.dirtyScopes.size > 0);
         setIdleStatus();
@@ -509,6 +557,7 @@ function syncToSheets(showFeedback) {
 }
 
 function loadFromSheets(showFeedback, silent) {
+  if (!syncSession) return Promise.resolve(false);
   if (state.unsaved && hasSyncableChanges()) return syncToSheets(showFeedback);
   if (state.syncing) return Promise.resolve(false);
   const requestRevision = state.revision;
@@ -516,7 +565,8 @@ function loadFromSheets(showFeedback, silent) {
   if (!silent) setStatus("saving", "Načítavam");
   return fetchRemote()
     .then(remote => {
-      state.backendLimited = !remote.events || !remote.tasks;
+      if (!remote) return false;
+      state.backendLimited = !remote.events;
       state.connectionError = false;
       state.pollFailures = 0;
       const changed = applyRemote(remote, requestRevision);
@@ -560,6 +610,7 @@ function liveSyncPaused() {
 
 function scheduleLiveSync(delay) {
   window.clearTimeout(state.liveSyncTimer);
+  if (!syncSession) return;
   state.liveSyncTimer = window.setTimeout(runLiveSync, typeof delay === "number" ? delay : liveSyncDelay());
 }
 
@@ -623,14 +674,6 @@ function formatDateLong(value) {
     day: "numeric",
     month: "long"
   });
-}
-
-function formatDue(value) {
-  if (!value) return "";
-  const today = dateKey(new Date());
-  if (value === today) return "Dnes";
-  if (value === dateKey(addDays(new Date(), 1))) return "Zajtra";
-  return parseDateKey(value).toLocaleDateString("sk-SK", { day: "numeric", month: "short" });
 }
 
 function makeCheck() {
@@ -1351,144 +1394,14 @@ function updateAllDayFields() {
   $("#event-time-fields").classList.toggle("hidden", $("#event-all-day").checked);
 }
 
-function nextTaskOrder() {
-  const records = visibleTasks();
-  return records.length ? Math.min(...records.map(item => item.order || 0)) - 1 : 0;
-}
-
-function addTask(title, dueDate, priority, assignedTo) {
-  const clean = String(title || "").trim().slice(0, 100);
-  if (!clean) return false;
-  const timestamp = nowIso();
-  state.tasks.unshift(stamp({
-    id: uid(),
-    title: clean,
-    done: false,
-    doneAt: null,
-    dueDate: dueDate || "",
-    priority: VALID_PRIORITIES.has(priority) ? priority : "normal",
-    assignedTo: VALID_ASSIGNEES.has(assignedTo) ? assignedTo : "both",
-    order: nextTaskOrder(),
-    deleted: false,
-    createdAt: timestamp,
-    createdById: device.id,
-    createdByType: device.type,
-    createdByLabel: device.label
-  }, timestamp));
-  persistAll();
-  markDirty(undefined, "tasks");
-  renderTasks();
-  haptic(10);
-  return true;
-}
-
-function toggleTask(id) {
-  const item = state.tasks.find(record => record.id === id && !record.deleted);
-  if (!item) return;
-  const timestamp = nowIso();
-  item.done = !item.done;
-  item.doneAt = item.done ? timestamp : null;
-  stamp(item, timestamp);
-  persistAll();
-  markDirty(450, "tasks");
-  renderTasks();
-  haptic(item.done ? 18 : 8);
-}
-
-function deleteTask(id) {
-  const item = state.tasks.find(record => record.id === id && !record.deleted);
-  if (!item) return;
-  item.deleted = true;
-  stamp(item);
-  persistAll();
-  markDirty(400, "tasks");
-  renderTasks();
-  haptic(8);
-}
-
-function clearDoneTasks() {
-  const records = visibleTasks().filter(item => item.done);
-  if (!records.length) return;
-  const timestamp = nowIso();
-  records.forEach(item => {
-    item.deleted = true;
-    stamp(item, timestamp);
-  });
-  persistAll();
-  markDirty(400, "tasks");
-  renderTasks();
-  haptic(12);
-}
-
-function renderTaskRow(item) {
-  const row = document.createElement("article");
-  row.className = "task-row " + item.priority + (item.done ? " completed" : "");
-  const bar = document.createElement("span");
-  bar.className = "priority-bar";
-  row.append(bar, makeCheck());
-  const copy = document.createElement("div");
-  copy.className = "task-copy";
-  const name = document.createElement("div");
-  name.className = "task-name";
-  name.textContent = item.title;
-  const meta = document.createElement("div");
-  meta.className = "task-meta";
-  if (item.dueDate) {
-    const due = document.createElement("span");
-    due.className = "due-chip" + (!item.done && item.dueDate < dateKey(new Date()) ? " overdue" : "");
-    due.textContent = formatDue(item.dueDate);
-    meta.appendChild(due);
-  }
-  const assignee = makeAssigneeBadge(item);
-  if (assignee) meta.appendChild(assignee);
-  const source = sourceParts(item);
-  const author = document.createElement("span");
-  author.className = "meta-author";
-  author.textContent = [source.author, source.time].filter(Boolean).join(" · ");
-  meta.appendChild(author);
-  copy.append(name, meta);
-  row.append(copy, makeDelete(() => deleteTask(item.id), "Vymazať " + item.title));
-  row.addEventListener("click", event => {
-    if (!event.target.closest("button")) toggleTask(item.id);
-  });
-  return row;
-}
-
-function renderTasks() {
-  const list = $("#task-list");
-  if (!list) return;
-  list.innerHTML = "";
-  const records = visibleTasks();
-  const open = records.filter(item => !item.done).sort(compareTasks);
-  const done = records.filter(item => item.done).sort(compareTasks);
-  $("#clear-tasks").disabled = done.length === 0;
-  if (!records.length) {
-    list.appendChild(makeEmpty(
-      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 7 2 2 4-4M12 7h8M4 14l2 2 4-4M12 14h8"/></svg>',
-      "Žiadne otvorené úlohy",
-      "Keď niečo treba vybaviť, napíšte to sem."
-    ));
-    return;
-  }
-  if (open.length) {
-    addListHeading(list, "Treba vybaviť", false);
-    open.forEach(item => list.appendChild(renderTaskRow(item)));
-  }
-  if (done.length) {
-    addListHeading(list, "Hotové", true);
-    done.forEach(item => list.appendChild(renderTaskRow(item)));
-  }
-}
-
 function renderAll() {
   renderShopping();
   renderCalendar();
-  renderTasks();
   updateDeviceUi();
 }
 
 function switchView(target) {
-  if (!["shopping", "calendar", "tasks"].includes(target)) return;
+  if (!["shopping", "calendar"].includes(target)) return;
   state.activeView = target;
   localStorage.setItem(STORAGE.activeView, target);
   $$(".view").forEach(view => {
@@ -1497,7 +1410,7 @@ function switchView(target) {
     view.classList.toggle("active", active);
   });
   $$(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.target === target));
-  const titles = { shopping: "Nákup", calendar: "Kalendár", tasks: "Úlohy" };
+  const titles = { shopping: "Nákup", calendar: "Kalendár" };
   $("#section-title").textContent = titles[target];
   if (target === "calendar") renderCalendar();
   if (!state.syncing) setIdleStatus();
@@ -1612,17 +1525,20 @@ function submitShoppingComposer() {
   }
 }
 
-function submitTaskComposer() {
-  const input = $("#task-input");
-  if (!input) return;
-  if (addTask(input.value, "", $("#task-priority").value, $("#task-assignee").value)) {
-    input.value = "";
-    $("#task-assignee").value = "both";
-    input.focus({ preventScroll: true });
-  }
-}
-
 function bindEvents() {
+  $("#sign-in").addEventListener("click", () => {
+    if (!loginClient || Date.now() >= loginExpiresAt) {
+      prepareLogin("Keď bude tlačidlo dostupné, skús prihlásenie znova.");
+      return;
+    }
+    $("#sign-in").disabled = true;
+    loginClient.requestCode();
+  });
+  $("#sign-out").addEventListener("click", () => {
+    const session = syncSession;
+    clearLogin("Prihlás sa svojím Google účtom.");
+    if (session) requestServer({ action: "logout", session }).catch(() => {});
+  });
   document.addEventListener("pointerdown", () => {
     state.lastInteractionAt = Date.now();
   }, { passive: true });
@@ -1698,18 +1614,6 @@ function bindEvents() {
     saveEventFromForm();
   });
   $("#delete-event").addEventListener("click", deleteCurrentEvent);
-
-  $("#task-form").addEventListener("submit", event => {
-    event.preventDefault();
-    submitTaskComposer();
-  });
-  $("#task-input").addEventListener("keydown", event => {
-    if (event.key !== "Enter" || event.isComposing) return;
-    event.preventDefault();
-    submitTaskComposer();
-  });
-  $("#clear-tasks").addEventListener("click", clearDoneTasks);
-
   $("#open-settings").addEventListener("click", () => openSheet("settings"));
   $("#close-settings").addEventListener("click", () => closeSheet("settings"));
   $("#settings-backdrop").addEventListener("click", () => closeSheet("settings"));
@@ -1741,20 +1645,28 @@ function bindEvents() {
 
 function boot() {
   if (state.unsaved && !state.dirtyScopes.size) {
-    ["shopping", "events", "tasks"].forEach(scope => state.dirtyScopes.add(scope));
+    ["shopping", "events"].forEach(scope => state.dirtyScopes.add(scope));
     persistDirtyScopes();
+  }
+  if (state.dirtyScopes.delete("tasks")) {
+    persistDirtyScopes();
+    setUnsaved(state.dirtyScopes.size > 0);
   }
   state.shopping = normalizeShopping(loadJson(STORAGE.shopping, []));
   state.events = normalizeEvents(loadJson(STORAGE.events, []));
-  state.tasks = normalizeTasks(loadJson(STORAGE.tasks, []));
   persistAll();
   populateTimeSelects();
   bindEvents();
   bindPullToRefresh();
-  switchView(state.activeView);
+  switchView(state.activeView === "calendar" ? "calendar" : "shopping");
   renderAll();
   updateDeviceUi();
   registerServiceWorker();
+  showPrivateApp(Boolean(syncSession));
+  if (!syncSession) {
+    prepareLogin();
+    return;
+  }
   const initialSync = state.unsaved ? syncToSheets(false) : loadFromSheets(false);
   Promise.resolve(initialSync).finally(() => scheduleLiveSync());
 }

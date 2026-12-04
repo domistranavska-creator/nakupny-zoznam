@@ -1,9 +1,9 @@
-const CACHE_NAME = "spolu-runtime-v2026-09-09-revert-tomorrow-v24";
+const CACHE_NAME = "spolu-runtime-v2026-12-04-private-sync-v27";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
-  "./styles.css",
-  "./app.js",
+  "./styles.css?v=26",
+  "./app.js?v=27",
   "./manifest.json",
   "./icons/icon_android_mdpi_48.png",
   "./icons/icon_android_hdpi_72.png",
