@@ -304,7 +304,11 @@ function markDirty(delay, scope) {
 }
 
 const SESSION_KEY = "spolu_sync_session_v1";
-let syncSession = sessionStorage.getItem(SESSION_KEY) || "";
+let syncSession = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY) || "";
+if (syncSession) {
+  localStorage.setItem(SESSION_KEY, syncSession);
+  sessionStorage.removeItem(SESSION_KEY);
+}
 let loginClient;
 let loginExpiresAt = 0;
 let identityLibrary;
@@ -396,7 +400,7 @@ async function completeLogin(result, challenge) {
         : "Prihlásenie sa nepodarilo. Skús znova.");
       return;
     }
-    sessionStorage.setItem(SESSION_KEY, response.session);
+    localStorage.setItem(SESSION_KEY, response.session);
     syncSession = response.session;
     showPrivateApp(true);
     scheduleLiveSync(0);
@@ -406,6 +410,7 @@ async function completeLogin(result, challenge) {
 }
 
 function clearLogin(message) {
+  if (localStorage.getItem(SESSION_KEY) === syncSession) localStorage.removeItem(SESSION_KEY);
   syncSession = "";
   sessionStorage.removeItem(SESSION_KEY);
   window.clearTimeout(state.liveSyncTimer);
